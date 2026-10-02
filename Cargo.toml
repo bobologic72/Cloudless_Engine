@@ -1,0 +1,17 @@
+[package]
+name = "Cloudless_Engine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.1", features = ["derive"] }
+glam = "0.33.2"
+image = "0.25.10"
+pollster = "1.0.1"
+wgpu = "30.0.0"
+winit = "0.30.13"
+
+serde = { version = "1", features = ["derive"] }
+ron = "0.8"
+rodio = "0.22"
+fontdue = "0.9"

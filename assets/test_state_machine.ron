@@ -1,0 +1,1 @@
+(initial:"idle",states:{"walking":(clip_path:"assets/walking_clip.ron",transitions:[(target:"idle",condition:SpeedBelow(0.1))]),"idle":(clip_path:"assets/idle_clip.ron",transitions:[(target:"walking",condition:SpeedAbove(0.1))])})

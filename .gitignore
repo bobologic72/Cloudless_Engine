@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+
+# Throwaway files written to the project root by cargo test
+/test_*.ron
+
+# Editor/OS clutter
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Scene saved at runtime by the F5 debug key
+/assets/editor_scene.ron
