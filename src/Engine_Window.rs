@@ -53,6 +53,7 @@ struct App{
     cursor_position: (f64, f64),
     selected_entity: Option<Entity>,
     component_registry: ComponentRegistry,
+    egui_state: Option<egui_winit::State>
 }
 
 const FIX_TIMESTEP: f32 = 1.0 / 60.0;
@@ -181,6 +182,15 @@ impl ApplicationHandler for App{
         );
 
         let mut gpu_state = pollster::block_on(GpuState::new(window.clone()));
+        let egui_state = egui_winit::State::new(
+            egui::Context::default(),
+            egui::ViewportId::ROOT,
+            &*window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(gpu_state.device.limits().max_texture_dimension_2d as usize),
+        );
+        self.egui_state = Some(egui_state);
         let audio_state = AudioState::new();
         let mut audio_server = AudioServer::new(audio_state.handle.mixer().clone());
         self.audio_state = Some(audio_state);
@@ -280,6 +290,11 @@ impl ApplicationHandler for App{
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        let egui_consumed = match (self.egui_state.as_mut(), self.window.as_ref()) {
+            (Some(state), Some(window)) => state.on_window_event(window, &event).consumed,
+            _ => false,
+        };
+
         match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
@@ -338,6 +353,30 @@ impl ApplicationHandler for App{
                         selected_text,
                     ];
 
+                    let (paint_jobs, mut texture_delta, screen) = {
+                        let window = self.window.as_ref().unwrap();
+                        let egui_state = self.egui_state.as_mut().unwrap();
+
+                        let raw_input = egui_state.take_egui_input(window);
+                        let ctx = egui_state.egui_ctx().clone();
+
+                        let full_output = ctx.run_ui(raw_input, |ui| {
+                            egui::Window::new("Cloudless").show(ui.ctx(), |ui| {
+                                ui.label("hello egui");
+                            });
+                        });
+
+                        egui_state.handle_platform_output(window, full_output.platform_output);
+                        let paint_jobs = ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+                        let screen = egui_wgpu::ScreenDescriptor {
+                            size_in_pixels: [gpu_state.config.width, gpu_state.config.height],
+                            pixels_per_point: full_output.pixels_per_point,
+                        };
+                        (paint_jobs, full_output.textures_delta, screen)
+                    };
+
+                    
+
                     if let Some(entity) = self.selected_entity {
                         let draw_order_text = match self.world.get::<DrawOrder>(entity) {
                             Some(drawo_order) => format!("Draw Order: {}", drawo_order.0),
@@ -362,7 +401,8 @@ impl ApplicationHandler for App{
                         }
                     }
 
-                    if gpu_state.render(&self.world, &ui_lines, self.selected_entity).is_err() {
+                    if gpu_state.render(&self.world, &ui_lines, self.selected_entity,
+                                        &paint_jobs, &mut texture_delta, &screen).is_err() {
                         event_loop.exit();
                     }
                 }
@@ -380,7 +420,7 @@ impl ApplicationHandler for App{
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key_code) = event.physical_key {
                     match event.state {
-                        ElementState::Pressed => {
+                        ElementState::Pressed if !egui_consumed => {
                             self.input.keys_held.insert(key_code);
 
                             if !event.repeat {
@@ -490,6 +530,7 @@ impl ApplicationHandler for App{
                                 }
                             }
                         }
+                        ElementState::Pressed => {}
                         ElementState::Released => { self.input.keys_held.remove(&key_code); }
                     }
                 }
@@ -499,7 +540,8 @@ impl ApplicationHandler for App{
                 self.cursor_position = (position.x, position.y);
             }
 
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: winit::event::MouseButton::Left, .. } => {
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: winit::event::MouseButton::Left, .. }
+                if !egui_consumed => {
                 if let Some(gpu_state) = self.gpu_state.as_ref() {
                     let world_point = gpu_state.camera.screen_to_world(
                         self.cursor_position.0 as f32,
@@ -511,6 +553,7 @@ impl ApplicationHandler for App{
                 }
             }
 
+            WindowEvent::Focused(false) => self.input.keys_held.clear(),
             _ => {}
         }
     }
@@ -636,6 +679,7 @@ struct GpuState {
     clip_server: ClipServer,
     ui_panel_texture: Option<Handle<Texture>>,
     instance_capacity: usize,
+    egui_renderer: egui_wgpu::Renderer,
 }
 
 impl GpuState {
@@ -813,6 +857,12 @@ impl GpuState {
             mapped_at_creation: false,
         });
 
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            config.format,
+            egui_wgpu::RendererOptions::default(),
+        );
+
         let clip_server = ClipServer::new();
 
         Self {
@@ -835,12 +885,28 @@ impl GpuState {
             font_server,
             ui_font: None,
             ui_panel_texture: None,
+            egui_renderer,
         }
     }
 
 
 
-    fn render(&mut self, world: &World, ui_lines: &[String], selected: Option<Entity>) -> Result<(), ()> {
+    fn render(
+        &mut self, 
+        world: &World, 
+        ui_lines: &[String], 
+        selected: Option<Entity>,
+        paint_jobs: &[egui::ClippedPrimitive],
+        texture_delta: &mut egui::TexturesDelta,
+        screen: &egui_wgpu::ScreenDescriptor,
+        ) -> Result<(), ()> {
+        for (id, image_deltas) in texture_delta.set.drain() {
+            for image_delta in image_deltas {
+                self.egui_renderer.update_texture(&self.device, &self.queue, id, &image_delta);
+            }
+        }
+        let to_free: Vec<egui::TextureId> = texture_delta.free.drain().collect();
+        
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) => {t},
             wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
@@ -992,7 +1058,37 @@ impl GpuState {
                 }
             }
         }
-        self.queue.submit(std::iter::once(encoder.finish()));
+        
+        let egui_cmd_bufs = self.egui_renderer.update_buffers(
+            &self.device, &self.queue, &mut encoder, paint_jobs, screen,
+        );
+
+        {
+            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui Pass"), 
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None, 
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut render_pass = render_pass.forget_lifetime();
+            self.egui_renderer.render(&mut render_pass, paint_jobs, screen);
+        }
+
+        for id in &to_free {
+            self.egui_renderer.free_texture(id);
+        }
+
+        self.queue.submit(egui_cmd_bufs.into_iter().chain(std::iter::once(encoder.finish())));
         self.queue.present(surface_texture);
         Ok(())
     }
@@ -1091,6 +1187,8 @@ pub fn run() {
     component_registry.register::<State>("State");
     component_registry.register::<DrawOrder>("DrawOrder");
 
+
+
     let mut app = App { 
         window: None,
         gpu_state: None,
@@ -1108,6 +1206,7 @@ pub fn run() {
         cursor_position: (0.0, 0.0),
         selected_entity: None,
         component_registry,
+        egui_state: None,
     };
     event_loop.run_app(&mut app).unwrap();
 }
