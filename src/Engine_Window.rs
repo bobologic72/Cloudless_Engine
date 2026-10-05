@@ -401,8 +401,8 @@ impl ApplicationHandler for App{
                         }
                     }
 
-                    if gpu_state.render(&self.world, &ui_lines, self.selected_entity,
-                                        &paint_jobs, &mut texture_delta, &screen).is_err() {
+                    gpu_state.game_render(&self.world, &ui_lines, self.selected_entity);
+                    if gpu_state.present_frame(&paint_jobs, &mut texture_delta, &screen).is_err() {
                         event_loop.exit();
                     }
                 }
@@ -621,6 +621,23 @@ fn ui_view_proj(width: f32, height: f32,) -> Mat4 {
     Mat4::orthographic_rh(0.0, width, height, 0.0, -1.0, 1.0)
 }
 
+fn create_game_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Game Target"),
+        size: wgpu::Extent3d { width: config.width, height: config.height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+             | wgpu::TextureUsages::TEXTURE_BINDING
+             | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[]
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 fn selection_outline_instances(world: &World, selected: Option<Entity>) -> Vec<InstanceData> {
     let Some(entity) = selected else { return Vec::new() };
     let Some(position) = world.get::<Position>(entity) else { return Vec::new() };
@@ -680,6 +697,8 @@ struct GpuState {
     ui_panel_texture: Option<Handle<Texture>>,
     instance_capacity: usize,
     egui_renderer: egui_wgpu::Renderer,
+    game_texture: wgpu::Texture,
+    game_view: wgpu::TextureView,
 }
 
 impl GpuState {
@@ -706,10 +725,15 @@ impl GpuState {
             .await
             .unwrap();
         let size = window.inner_size();
-        let config = surface
+        let mut config = surface
             .get_default_config(&adapter, size.width, size.height)
             .unwrap();
+        let caps = surface.get_capabilities(&adapter);
+        if caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+            config.usage |= wgpu::TextureUsages::COPY_DST;
+        }
         surface.configure(&device, &config);
+        let (game_texture, game_view) = create_game_target(&device, &config);
 
         let camera = Camera {
             position: glam::Vec3::ZERO,
@@ -886,48 +910,17 @@ impl GpuState {
             ui_font: None,
             ui_panel_texture: None,
             egui_renderer,
+            game_texture,
+            game_view
         }
     }
 
-
-
-    fn render(
+    fn game_render(
         &mut self, 
         world: &World, 
         ui_lines: &[String], 
         selected: Option<Entity>,
-        paint_jobs: &[egui::ClippedPrimitive],
-        texture_delta: &mut egui::TexturesDelta,
-        screen: &egui_wgpu::ScreenDescriptor,
-        ) -> Result<(), ()> {
-        for (id, image_deltas) in texture_delta.set.drain() {
-            for image_delta in image_deltas {
-                self.egui_renderer.update_texture(&self.device, &self.queue, id, &image_delta);
-            }
-        }
-        let to_free: Vec<egui::TextureId> = texture_delta.free.drain().collect();
-        
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => {t},
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                println!("Suboptimal");
-                self.surface.configure(&self.device, &self.config);
-                t
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => { println!("Timeout"); return Ok(()); }
-            wgpu::CurrentSurfaceTexture::Occluded => { println!("Occluded"); return Ok(()); }
-            wgpu::CurrentSurfaceTexture::Validation => { println!("Validation"); return Ok(()); }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                println!("Outdated");
-                self.surface.configure(&self.device, &self.config);
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                println!("Lost");
-                return Err(());
-            }
-        };
-
+        ) {
         let (mut instances, batches) = collect_sprite_instances(&world, &self.clip_server);
 
         let selection_range = self.ui_panel_texture.map(|texture| {
@@ -983,10 +976,6 @@ impl GpuState {
             bytemuck::cast_slice(&instances),
         );
         
-        let view = surface_texture
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        
         let view_proj = self.camera.build_view_project_matrix();
         self.queue.write_buffer(
             &self.camera_buffer,
@@ -1004,7 +993,7 @@ impl GpuState {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Clear Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.game_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1058,6 +1047,55 @@ impl GpuState {
                 }
             }
         }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    fn present_frame(
+        &mut self,
+        paint_jobs: &[egui::ClippedPrimitive],
+        texture_delta: &mut egui::TexturesDelta,
+        screen: &egui_wgpu::ScreenDescriptor,
+    ) -> Result<(), ()> {
+        for (id, image_deltas) in texture_delta.set.drain() {
+            for image_delta in image_deltas {
+                self.egui_renderer.update_texture(&self.device, &self.queue, id, &image_delta);
+            }
+        }
+        let to_free: Vec<egui::TextureId> = texture_delta.free.drain().collect();
+
+        let surface_texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => {t},
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                println!("Suboptimal");
+                self.surface.configure(&self.device, &self.config);
+                t
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => { println!("Timeout"); return Ok(()); }
+            wgpu::CurrentSurfaceTexture::Occluded => { println!("Occluded"); return Ok(()); }
+            wgpu::CurrentSurfaceTexture::Validation => { println!("Validation"); return Ok(()); }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                println!("Outdated");
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                println!("Lost");
+                return Err(());
+            }
+        };
+
+        let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Present Encoder")
+        });
+
+        encoder.copy_texture_to_texture(
+            self.game_texture.as_image_copy(),
+            surface_texture.texture.as_image_copy(),
+            self.game_texture.size(),
+        );
+
         
         let egui_cmd_bufs = self.egui_renderer.update_buffers(
             &self.device, &self.queue, &mut encoder, paint_jobs, screen,
@@ -1098,6 +1136,10 @@ impl GpuState {
             self.config.width = width;
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
+
+            let (game_texture, game_view) = create_game_target(&self.device, &self.config);
+            self.game_texture = game_texture;
+            self.game_view = game_view;
 
             let view_proj = ui_view_proj(width as f32, height as f32);
             self.queue.write_buffer(
