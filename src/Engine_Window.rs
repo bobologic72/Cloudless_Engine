@@ -51,7 +51,8 @@ struct App{
     hit_clip: Option<Handle<AudioClip>>,
     selected_entity: Option<Entity>,
     component_registry: ComponentRegistry,
-    egui_state: Option<egui_winit::State>
+    egui_state: Option<egui_winit::State>,
+    debug_text: String,
 }
 
 const FIX_TIMESTEP: f32 = 1.0 / 60.0;
@@ -367,6 +368,7 @@ impl ApplicationHandler for App{
                         let full_output = ctx.run_ui(raw_input, |ui| {
                             egui::Panel::left("inspector").show(ui, |ui| {
                                 ui.label("side panel");
+                                ui.text_edit_singleline(&mut self.debug_text);
                                 ui.take_available_space();
                             });
                             egui::CentralPanel::no_frame().show(ui, |ui| {
