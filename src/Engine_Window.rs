@@ -1,6 +1,5 @@
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event::MouseButton;
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::window::{Window, WindowId};
 use std::sync::Arc;
@@ -50,7 +49,6 @@ struct App{
     spatial_grid: SpatialGrid,
     collision_state: CollisionState,
     hit_clip: Option<Handle<AudioClip>>,
-    cursor_position: (f64, f64),
     selected_entity: Option<Entity>,
     component_registry: ComponentRegistry,
     egui_state: Option<egui_winit::State>
@@ -353,16 +351,46 @@ impl ApplicationHandler for App{
                         selected_text,
                     ];
 
+                    let game_texture_id = gpu_state.game_texture_id;
+                    let tex_w = gpu_state.config.width;
+                    let tex_h = gpu_state.config.height;
+                    let mut viewport_px = [tex_w, tex_h];
+                    let mut pick_request: Option<(egui::Pos2, egui::Rect)> = None;
+
+
                     let (paint_jobs, mut texture_delta, screen) = {
                         let window = self.window.as_ref().unwrap();
                         let egui_state = self.egui_state.as_mut().unwrap();
-
                         let raw_input = egui_state.take_egui_input(window);
                         let ctx = egui_state.egui_ctx().clone();
 
                         let full_output = ctx.run_ui(raw_input, |ui| {
-                            egui::Window::new("Cloudless").show(ui.ctx(), |ui| {
-                                ui.label("hello egui");
+                            egui::Panel::left("inspector").show(ui, |ui| {
+                                ui.label("side panel");
+                                ui.take_available_space();
+                            });
+                            egui::CentralPanel::no_frame().show(ui, |ui| {
+                                let size = ui.available_size();
+                                let ppp = ui.pixels_per_point();
+                                let w_px = ((size.x * ppp).round() as u32).clamp(1, tex_w);
+                                let h_px = ((size.y * ppp).round() as u32).clamp(1, tex_h);
+                                viewport_px = [w_px, h_px];
+
+                                let uv = egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(w_px as f32 / tex_w as f32, h_px as f32 / tex_h as f32),
+                                );
+
+                                let response = ui.add(
+                                    egui::Image::new((game_texture_id, size))
+                                        .uv(uv)
+                                        .sense(egui::Sense::click()),
+                                );
+                                if response.clicked() {
+                                    if let Some(pos) = response.interact_pointer_pos() {
+                                        pick_request = Some((pos, response.rect));
+                                    }
+                                }   
                             });
                         });
 
@@ -375,7 +403,17 @@ impl ApplicationHandler for App{
                         (paint_jobs, full_output.textures_delta, screen)
                     };
 
-                    
+                    gpu_state.set_game_viewport(viewport_px);
+
+                    if let Some((pos, rect)) = pick_request {
+                        let world_point = gpu_state.camera.screen_to_world(
+                            pos.x - rect.min.x,
+                            pos.y - rect.min.y,
+                            rect.width(),
+                            rect.height(),
+                        );
+                        self.selected_entity = pick_entity(&self.world, world_point);
+                    }
 
                     if let Some(entity) = self.selected_entity {
                         let draw_order_text = match self.world.get::<DrawOrder>(entity) {
@@ -536,23 +574,6 @@ impl ApplicationHandler for App{
                 }
             }        
 
-            WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_position = (position.x, position.y);
-            }
-
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: winit::event::MouseButton::Left, .. }
-                if !egui_consumed => {
-                if let Some(gpu_state) = self.gpu_state.as_ref() {
-                    let world_point = gpu_state.camera.screen_to_world(
-                        self.cursor_position.0 as f32,
-                        self.cursor_position.1 as f32,
-                        gpu_state.config.width as f32,
-                        gpu_state.config.height as f32,
-                    );
-                    self.selected_entity = pick_entity(&self.world, world_point);
-                }
-            }
-
             WindowEvent::Focused(false) => self.input.keys_held.clear(),
             _ => {}
         }
@@ -621,7 +642,11 @@ fn ui_view_proj(width: f32, height: f32,) -> Mat4 {
     Mat4::orthographic_rh(0.0, width, height, 0.0, -1.0, 1.0)
 }
 
-fn create_game_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> (wgpu::Texture, wgpu::TextureView) {
+fn create_game_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+    let egui_format = config.format.remove_srgb_suffix();
+    let view_formats: &[wgpu::TextureFormat] = if config.format.is_srgb() { &[egui_format] } else { &[] };
+
+    
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Game Target"),
         size: wgpu::Extent3d { width: config.width, height: config.height, depth_or_array_layers: 1 },
@@ -632,10 +657,16 @@ fn create_game_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
              | wgpu::TextureUsages::TEXTURE_BINDING
              | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[]
+        view_formats,
     });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+
+    let render_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let egui_view = texture.create_view(&wgpu::TextureViewDescriptor {
+        format: Some(egui_format),
+        ..Default::default()
+    });
+    
+    (texture, render_view, egui_view)
 }
 
 fn selection_outline_instances(world: &World, selected: Option<Entity>) -> Vec<InstanceData> {
@@ -699,6 +730,8 @@ struct GpuState {
     egui_renderer: egui_wgpu::Renderer,
     game_texture: wgpu::Texture,
     game_view: wgpu::TextureView,
+    game_texture_id: egui::TextureId,
+    game_viewport: [u32; 2],
 }
 
 impl GpuState {
@@ -733,7 +766,7 @@ impl GpuState {
             config.usage |= wgpu::TextureUsages::COPY_DST;
         }
         surface.configure(&device, &config);
-        let (game_texture, game_view) = create_game_target(&device, &config);
+        let (game_texture, game_view, game_egui_view) = create_game_target(&device, &config);
 
         let camera = Camera {
             position: glam::Vec3::ZERO,
@@ -881,19 +914,25 @@ impl GpuState {
             mapped_at_creation: false,
         });
 
-        let egui_renderer = egui_wgpu::Renderer::new(
+        let mut egui_renderer = egui_wgpu::Renderer::new(
             &device,
             config.format,
             egui_wgpu::RendererOptions::default(),
         );
 
+        let game_texture_id = egui_renderer.register_native_texture(
+            &device, &game_egui_view, wgpu::FilterMode::Nearest,
+        );
+
         let clip_server = ClipServer::new();
+
+        let game_viewport = [config.width, config.height];
 
         Self {
             surface,
             device,
             queue,
-            config,
+            config: config,
             vertex_buffer,
             render_pipeline,
             camera,
@@ -911,7 +950,9 @@ impl GpuState {
             ui_panel_texture: None,
             egui_renderer,
             game_texture,
-            game_view
+            game_view,
+            game_texture_id,
+            game_viewport,
         }
     }
 
@@ -1013,6 +1054,11 @@ impl GpuState {
                 multiview_mask: None,
             });
             render_pass.set_pipeline(&self.render_pipeline);
+            render_pass.set_viewport(
+                0.0, 0.0,
+                self.game_viewport[0] as f32, self.game_viewport[1] as f32,
+                0.0, 1.0,
+            );
             render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
@@ -1089,13 +1135,6 @@ impl GpuState {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Present Encoder")
         });
-
-        encoder.copy_texture_to_texture(
-            self.game_texture.as_image_copy(),
-            surface_texture.texture.as_image_copy(),
-            self.game_texture.size(),
-        );
-
         
         let egui_cmd_bufs = self.egui_renderer.update_buffers(
             &self.device, &self.queue, &mut encoder, paint_jobs, screen,
@@ -1137,9 +1176,13 @@ impl GpuState {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
 
-            let (game_texture, game_view) = create_game_target(&self.device, &self.config);
+            let (game_texture, game_view, game_egui_view) = create_game_target(&self.device, &self.config);
             self.game_texture = game_texture;
             self.game_view = game_view;
+
+            self.egui_renderer.update_egui_texture_from_wgpu_texture(
+                &self.device, &game_egui_view, wgpu::FilterMode::Nearest, self.game_texture_id,
+            );
 
             let view_proj = ui_view_proj(width as f32, height as f32);
             self.queue.write_buffer(
@@ -1149,6 +1192,13 @@ impl GpuState {
             )
         }
     }   
+
+    fn set_game_viewport(&mut self, size: [u32; 2]) {
+        let w = size[0].clamp(1, self.config.width);
+        let h = size[1].clamp(1, self.config.height);
+        self.game_viewport = [w, h];
+        self.camera.half_width = self.camera.half_height * (w as f32 / h as f32);
+    }
 }
 
 pub fn pick_entity(world: &World, point: glam::Vec2) -> Option<Entity> {
@@ -1245,7 +1295,6 @@ pub fn run() {
         world,
         spatial_grid: SpatialGrid::new(1.0),
         collision_state: CollisionState::default(),
-        cursor_position: (0.0, 0.0),
         selected_entity: None,
         component_registry,
         egui_state: None,
