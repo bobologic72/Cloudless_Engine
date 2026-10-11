@@ -1233,7 +1233,7 @@ fn collider_area(collider: &Collider) -> f32 {
     }
 }
 
-const EDIT_MOVE_SPEED: f32 = 100.0;
+const EDIT_MOVE_SPEED: f32 = 1.0;
 
 pub fn editor_system(world: &mut World, input: &InputState, selected: Option<Entity>, dt: f32) {
     let Some(entity) = selected else { return };
@@ -1300,6 +1300,7 @@ pub fn run() {
         selected_entity: None,
         component_registry,
         egui_state: None,
+        debug_text: String::new(),
     };
     event_loop.run_app(&mut app).unwrap();
 }
