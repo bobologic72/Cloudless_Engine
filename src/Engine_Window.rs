@@ -19,7 +19,7 @@ use crate::audio::{AudioState, AudioServer, AudioClip, AudioSource, audio_system
 use rodio::Player;
 use rodio::buffer::SamplesBuffer;
 use std::num::NonZero;
-use crate::text::{FontServer, FontAtlas, string_to_quads};
+use crate::text::{FontServer, FontAtlas};
 use glam::{Mat4, Vec3, Quat};
 use crate::scene::{Scene, save_scene, load_scene, ComponentRegistry, NotSaveable};
 use crate::state_machine::{StateMachineServer, State, state_machine_system};
@@ -52,7 +52,6 @@ struct App{
     selected_entity: Option<Entity>,
     component_registry: ComponentRegistry,
     egui_state: Option<egui_winit::State>,
-    debug_text: String,
 }
 
 const FIX_TIMESTEP: f32 = 1.0 / 60.0;
@@ -155,7 +154,7 @@ fn collect_sprite_instances(world: &World, clip_server: &ClipServer) -> (Vec<Ins
     (instances, batches)
 }
 
-fn ui_rect_instance(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> InstanceData {
+fn rect_instance(pos: [f32; 2], size: [f32; 2], color: [f32; 4]) -> InstanceData {
     let transform = Mat4::from_scale_rotation_translation(
         Vec3::new(size[0], -size[1], 1.0),
         Quat:: IDENTITY,
@@ -207,7 +206,7 @@ impl ApplicationHandler for App{
         gpu_state.ui_font = Some(font_handle);
 
         let panel_texture = gpu_state.asset_server.load_texture(&gpu_state.device, &gpu_state.queue, "assets/white_pixel.png");
-        gpu_state.ui_panel_texture = Some(panel_texture);
+        gpu_state.white_texture = Some(panel_texture);
 
         self.audio_server = Some(audio_server);
         self.window = Some(window.clone());
@@ -341,17 +340,6 @@ impl ApplicationHandler for App{
                     animation_system(&mut self.world, &gpu_state.clip_server, frame_time);                    
                     editor_system(&mut self.world, &self.input, self.selected_entity, frame_time);
 
-                    let selected_text = match self.selected_entity {
-                        Some(entity) => format!("Selected: {:?}", entity),
-                        None => "Selcted: none".to_string()
-                    };
-
-                    let mut ui_lines = vec![
-                        format!("Collisions: {}", self.collision_state.active_pairs.len()),
-                        format!("Entities: {}", self.world.live_entities().count()),
-                        selected_text,
-                    ];
-
                     let game_texture_id = gpu_state.game_texture_id;
                     let tex_w = gpu_state.config.width;
                     let tex_h = gpu_state.config.height;
@@ -367,10 +355,40 @@ impl ApplicationHandler for App{
 
                         let full_output = ctx.run_ui(raw_input, |ui| {
                             egui::Panel::left("inspector").show(ui, |ui| {
-                                ui.label("side panel");
-                                ui.text_edit_singleline(&mut self.debug_text);
+                                egui::CollapsingHeader::new("World").default_open(true).show(ui, |ui| {
+                                    ui.label(format!("Collisions: {}", self.collision_state.active_pairs.len()));
+                                    ui.label(format!("Entities: {}", self.world.live_entities().count()));
+                                });
+
+                                egui::CollapsingHeader::new("Selected").default_open(true).show(ui, |ui| {
+                                    let Some(entity) = self.selected_entity else {
+                                        ui.weak("none");
+                                        return;
+                                    };
+                                    ui.label(format!("Entity {} (gen {})", entity.index, entity.generation));
+
+                                    match self.world.get::<DrawOrder>(entity) {
+                                        Some(draw_order) => ui.label(format!("Draw Order: {}", draw_order.0)),
+                                        None => ui.label("Draw Order: 0 (default)"),
+                                    };
+
+                                    if let Some(state) = self.world.get::<State>(entity) {
+                                        let animator_path = self.world.get::<Animator>(entity)
+                                            .and_then(|animator| gpu_state.clip_server.get_path(animator.clip.clone()))
+                                            .unwrap_or("?");
+                                        let resolved_path = self.state_machine_server.get(state.machine.clone())
+                                            .and_then(|machine| machine.states.get(&state.current))
+                                            .and_then(|def| gpu_state.clip_server.get_path(def.clip.clone()))
+                                            .unwrap_or("?");
+                                        ui.label(format!("State: {}", state.current));
+                                        ui.label(format!(" Playing: {}", animator_path));
+                                        ui.label(format!(" Resolved: {}", resolved_path));
+                                    }
+                                });
+
                                 ui.take_available_space();
                             });
+
                             egui::CentralPanel::no_frame().show(ui, |ui| {
                                 let size = ui.available_size();
                                 let ppp = ui.pixels_per_point();
@@ -417,31 +435,7 @@ impl ApplicationHandler for App{
                         self.selected_entity = pick_entity(&self.world, world_point);
                     }
 
-                    if let Some(entity) = self.selected_entity {
-                        let draw_order_text = match self.world.get::<DrawOrder>(entity) {
-                            Some(drawo_order) => format!("Draw Order: {}", drawo_order.0),
-                            None => "Draw Order: 0 (default)".to_string(),
-                        };
-                        ui_lines.push(draw_order_text);
-
-                        if let Some(state) = self.world.get::<State>(entity) {
-                            let animator_path = self.world.get::<Animator>(entity) 
-                                .and_then(|animator| gpu_state.clip_server.get_path(animator.clip.clone()))
-                                .unwrap_or("?");
-                        
-                            let resolved_path = self.state_machine_server.get(state.machine.clone())
-                                .and_then(|machine| machine.states.get(&state.current))
-                                .and_then(|def| gpu_state.clip_server.get_path(def.clip.clone()))
-                                .unwrap_or("?");
-                            
-                            ui_lines.push(format!(
-                                "State: {} (Playing: {}, Resolved: {})",
-                                state.current, animator_path, resolved_path
-                            ));
-                        }
-                    }
-
-                    gpu_state.game_render(&self.world, &ui_lines, self.selected_entity);
+                    gpu_state.game_render(&self.world, self.selected_entity);
                     if gpu_state.present_frame(&paint_jobs, &mut texture_delta, &screen).is_err() {
                         event_loop.exit();
                     }
@@ -640,10 +634,6 @@ impl Camera {
 
 }
 
-fn ui_view_proj(width: f32, height: f32,) -> Mat4 {
-    Mat4::orthographic_rh(0.0, width, height, 0.0, -1.0, 1.0)
-}
-
 fn create_game_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
     let egui_format = config.format.remove_srgb_suffix();
     let view_formats: &[wgpu::TextureFormat] = if config.format.is_srgb() { &[egui_format] } else { &[] };
@@ -693,10 +683,10 @@ fn selection_outline_instances(world: &World, selected: Option<Entity>) -> Vec<I
     let color = [1.0, 1.0, 0.0, 1.0];
 
     vec![
-        ui_rect_instance([cx, cy + h / 2.0 - THICKNESS / 2.0], [w, THICKNESS], color), // top
-        ui_rect_instance([cx, cy - h / 2.0 + THICKNESS / 2.0], [w, THICKNESS], color), // bottom
-        ui_rect_instance([cx - w / 2.0 + THICKNESS / 2.0, cy], [THICKNESS, h - 2.0 * THICKNESS], color), // left
-        ui_rect_instance([cx + w / 2.0 - THICKNESS / 2.0, cy], [THICKNESS, h - 2.0 * THICKNESS], color), // right
+        rect_instance([cx, cy + h / 2.0 - THICKNESS / 2.0], [w, THICKNESS], color), // top
+        rect_instance([cx, cy - h / 2.0 + THICKNESS / 2.0], [w, THICKNESS], color), // bottom
+        rect_instance([cx - w / 2.0 + THICKNESS / 2.0, cy], [THICKNESS, h - 2.0 * THICKNESS], color), // left
+        rect_instance([cx + w / 2.0 - THICKNESS / 2.0, cy], [THICKNESS, h - 2.0 * THICKNESS], color), // right
     ]
 }
 
@@ -715,8 +705,6 @@ struct GpuState {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     vertex_buffer: wgpu::Buffer,
-    ui_camera_buffer: wgpu::Buffer,
-    ui_camera_bind_group: wgpu::BindGroup,
     font_server: FontServer,
     ui_font: Option<Handle<FontAtlas>>,
     render_pipeline: wgpu::RenderPipeline,
@@ -727,7 +715,7 @@ struct GpuState {
     instance_buffer: wgpu::Buffer,
     asset_server: AssetServer,
     clip_server: ClipServer,
-    ui_panel_texture: Option<Handle<Texture>>,
+    white_texture: Option<Handle<Texture>>,
     instance_capacity: usize,
     egui_renderer: egui_wgpu::Renderer,
     game_texture: wgpu::Texture,
@@ -809,24 +797,6 @@ impl GpuState {
             }],
         });
 
-        let ui_camera_uniform = CameraUniform {
-            view_proj: ui_view_proj(config.width as f32, config.height as f32,).to_cols_array_2d(),
-        };
-
-        let ui_camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("UI Camera Buffer"),
-            contents: bytemuck::cast_slice(&[ui_camera_uniform]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let ui_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("UI Camera Bind Group"),
-            layout: &camera_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ui_camera_buffer.as_entire_binding(),
-            }],
-        });
         let font_server = FontServer::new();
 
         let asset_server = AssetServer::new(&device);
@@ -945,11 +915,9 @@ impl GpuState {
             instance_capacity: 64,
             asset_server,
             clip_server,
-            ui_camera_bind_group,
-            ui_camera_buffer,
             font_server,
             ui_font: None,
-            ui_panel_texture: None,
+            white_texture: None,
             egui_renderer,
             game_texture,
             game_view,
@@ -961,42 +929,16 @@ impl GpuState {
     fn game_render(
         &mut self, 
         world: &World, 
-        ui_lines: &[String], 
         selected: Option<Entity>,
         ) {
         let (mut instances, batches) = collect_sprite_instances(&world, &self.clip_server);
 
-        let selection_range = self.ui_panel_texture.map(|texture| {
+        let selection_range = self.white_texture.map(|texture| {
             let start = instances.len() as u32;
             instances.extend(selection_outline_instances(world, selected));
             (texture, start..(instances.len() as u32))
         });
 
-        let ui_rect_range = self.ui_panel_texture.map(|texture| {
-            let start = instances.len() as u32;
-            const CHAR_WIDTH: f32 = 16.0;
-            const LINE_HEIGHT: f32 = 28.0;
-            const PADDING: f32 = 8.0;
-
-            let max_chars = ui_lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-            let panel_w = (max_chars as f32) * CHAR_WIDTH + PADDING * 2.0;
-            let panel_h = (ui_lines.len() as f32) * LINE_HEIGHT + PADDING;
-
-            instances.push(ui_rect_instance([6.0, 6.0], [panel_w, panel_h], [0.05, 0.05, 0.5, 1.0]));
-            (texture, start..(instances.len() as u32))
-        });
-        
-        let ui_range = self.ui_font.as_ref().and_then(|handle| {
-            self.font_server.get_font(handle.clone()).map(|font| {
-                let start = instances.len() as u32;
-                const LINE_HEIGHT: f32 = 28.0;
-                for (i, line) in ui_lines.iter().enumerate() {
-                    let y = 10.0 + (i as f32) * LINE_HEIGHT;
-                    instances.extend(string_to_quads(line, font, [10.0, y], [16.0, 24.0]));
-                }
-                (font.texture, start..(instances.len() as u32))
-            })
-        });
 
         if instances.len() > self.instance_capacity {
             let mut new_capacity = self.instance_capacity.max(1);
@@ -1080,20 +1022,6 @@ impl GpuState {
                 }
             }
 
-            render_pass.set_bind_group(0, &self.ui_camera_bind_group, &[]);
-
-            if let Some((texture, range)) = ui_rect_range {
-                if let Some(bind_group) = self.asset_server.get_bind_group(texture) {
-                    render_pass.set_bind_group(1, bind_group, &[]);
-                    render_pass.draw_indexed(0..6, 0, range);
-                }
-            }
-            if let Some((texture, range)) = ui_range {
-                if let Some(bind_group) = self.asset_server.get_bind_group(texture) {
-                    render_pass.set_bind_group(1, bind_group, &[]);
-                    render_pass.draw_indexed(0..6, 0, range);
-                }
-            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -1186,12 +1114,6 @@ impl GpuState {
                 &self.device, &game_egui_view, wgpu::FilterMode::Nearest, self.game_texture_id,
             );
 
-            let view_proj = ui_view_proj(width as f32, height as f32);
-            self.queue.write_buffer(
-                &self.ui_camera_buffer,
-                0,
-                bytemuck::cast_slice(&[CameraUniform { view_proj: view_proj.to_cols_array_2d() }])
-            )
         }
     }   
 
@@ -1300,7 +1222,6 @@ pub fn run() {
         selected_entity: None,
         component_registry,
         egui_state: None,
-        debug_text: String::new(),
     };
     event_loop.run_app(&mut app).unwrap();
 }
